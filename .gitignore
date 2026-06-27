@@ -1,0 +1,19 @@
+# Private input
+data/child_data.json
+
+# Generated reports and charts
+output/*
+!output/.gitkeep
+
+# Downloaded source documents; keep only the instructions
+data/sources/*
+!data/sources/README.md
+
+# Python/editor artifacts
+__pycache__/
+*.py[cod]
+.claude/
+.codex/
+.agents/
+.venv/
+venv/
