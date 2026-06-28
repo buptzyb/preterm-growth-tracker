@@ -807,10 +807,11 @@ def derive_ages(child):
             continue
         cur = [f for f in fl if f[0] >= day_start]                 # 本日称重后第一顿起
         nxt = by_date.get((_parse(m["date"]) + timedelta(days=1)).isoformat())
-        real = nxt and has(nxt.get("feeds"))                       # 次日凌晨有实测?
+        real = (nxt and has(nxt.get("feeds"))
+                and not nxt.get("feeds_estimated"))                 # 次日凌晨为真实记录?
         if real:
             tail = [f for f in nxt["feeds"] if f[0] < day_start]
-        else:    # 缺次日数据: 次晨按兜底方案估(用 DEFAULT_FEEDS 的 hour<9 顿)
+        else:    # 缺次日实测: 次晨按 fallback_feeds 的 hour<9 顿估算
             tail = [f for f in fallback_feeds if f[0] < day_start]
         win = cur + tail
         m["feed_formula_ml"] = sum(f[1] for f in win)              # 配方=加水量
@@ -991,8 +992,9 @@ def draw_feeding(axL, child, standard="who"):
     breast = [m.get("feed_breast_ml", 0) for m in ds]
     total = [f + b for f, b in zip(formula, breast)]
     labels = [m["date"][5:] for m in ds]
-    # 预估日(只有喂养计划、尚未称重): 体重用最近一次实测前向填充, 仅供画目标线
-    is_plan = [m.get("weight_kg") is None for m in ds]
+    # 预估日或兜底预填日: 体重缺失时前向填充, 仅供画目标线
+    is_fallback = [bool(m.get("feeds_estimated")) for m in ds]
+    is_plan = [m.get("weight_kg") is None or is_fallback[i] for i, m in enumerate(ds)]
     # 次晨按本日估(缺次日凌晨实测, 用本日凌晨顿填充)
     tail_est = [not m.get("feed_window_complete") for m in ds]
 
@@ -1012,7 +1014,8 @@ def draw_feeding(axL, child, standard="who"):
                 bb.set_hatch("//"); bb.set_alpha(0.5)
     for i in x:
         bf = breast[i] / total[i] * 100 if total[i] else 0
-        tag = "\n(预估)" if is_plan[i] else ("\n(次晨估)" if tail_est[i] else "")
+        tag = ("\n(兜底预估)" if is_fallback[i] else "\n(预估)") if is_plan[i] else (
+              "\n(次晨估)" if tail_est[i] else "")
         mlkg = "\n%.0f mL/kg" % (total[i] / eff[i]) if eff[i] else ""   # 按当天体重
         # 柱顶: 总量 + mL/kg(当天体重) + 母乳占比 (预估/未满日加标注)
         axL.text(i, total[i] + 6, "%d mL%s\n母乳%.0f%%%s" % (total[i], mlkg, bf, tag),
