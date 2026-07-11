@@ -20,7 +20,7 @@
 
 data/child_data.json 和 output/ 下的生成文件默认被 Git 忽略。公开提交中只有完全虚构的 data/child_data.example.json。请不要使用 git add -f 强行添加真实数据或报告。
 
-喂养记录格式为 [小时, 配方奶加水量 mL, 母乳量 mL]。奶粉名称、热量、冲调体积比、统计日起点和缺失次晨记录时的兜底方案均放在私人数据文件的 feeding_config 中。 新增一天可先复制 fallback_feeds，并设置 feeds_estimated=true；逐顿确认时把小时加入 feeds_confirmed_hours，报告会区分兜底预估与部分兜底，全部确认后删除两个标记。
+喂养记录由 `feeding_config.feed_order` 显式声明字段顺序，前两列固定为小时和母乳量，后面可跟一种或多种配方奶加水量；`feeding_config.formulas` 为每个配方列分别声明名称、热量和冲调体积比。旧三列记录 `[小时, 母乳量, 第一种配方奶加水量]` 会继续兼容，缺少的新增配方列按 0 处理。新增一天时可先复制 `fallback_feeds`；只要数据写入 `feeds` 就按真实记录处理，之后有变动直接更正对应一顿。
 
 ## 目录
 

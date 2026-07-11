@@ -2,11 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 绘制两类生长曲线图：
-  1. 中国 0~12 月龄男童 体重 / 身长 百分位曲线 (WS/T 423-2022 《7岁以下儿童生长标准》)
+  1. 中国 0~3 月龄男童 体重 / 身长曲线及百分位追赶历史 (WS/T 423-2022 《7岁以下儿童生长标准》)
   2. Fenton 第三代 (2025) 早产男婴生长曲线 (体重 / 身长 / 头围)
 
 数据来源：
   - 中国标准：国家卫健委 WS/T 423-2022 标准 PDF 表 A.1(年龄别体重) / 表 A.3(年龄别身长)
+    / 表 A.11(年龄别头围)
     https://www.nhc.gov.cn  (2023-03-01 起实施, 基于 2015 年九市儿童体格发育调查)
   - Fenton 第三代 (2025): Fenton TR et al., Paediatr Perinat Epidemiol 2025; doi:10.1111/ppe.70035
     官方 ucalgary meta-analysis LMS 参数 (fenton2025_boys_lms.json),
@@ -27,6 +28,52 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.font_manager as fm
 from matplotlib.ticker import MultipleLocator
+
+FEED_ORDER = ("hour", "breast_milk_ml", "formula_water_ml")
+FEED_HOUR = 0
+FEED_BREAST_ML = 1
+
+
+def _feed_amount(feed, index):
+    """读取一顿中的某列；旧记录缺少后来新增的配方列时按 0 处理。"""
+    return feed[index] if index < len(feed) else 0
+
+
+def formula_specs(cfg):
+    """按 feed_order 返回配方奶列定义；每种配方拥有独立冲调比和热量。"""
+    specs = []
+    for index, field in enumerate(cfg["feed_order"]):
+        if index < 2:
+            continue
+        spec = cfg["formulas"][field]
+        specs.append({"field": field, "index": index, **spec})
+    return specs
+
+
+def summarize_feeds(feeds, cfg):
+    """汇总一组逐顿记录，兼容旧三列和新多配方记录。"""
+    breast = sum(_feed_amount(feed, FEED_BREAST_ML) for feed in feeds)
+    formulas = {}
+    for spec in formula_specs(cfg):
+        water = sum(_feed_amount(feed, spec["index"]) for feed in feeds)
+        formulas[spec["field"]] = {
+            **spec,
+            "water_ml": water,
+            "solution_ml": water * spec["water_to_solution_ratio"],
+            "kcal": water * spec["kcal_per_ml_water"],
+        }
+    formula_water = sum(item["water_ml"] for item in formulas.values())
+    formula_solution = sum(item["solution_ml"] for item in formulas.values())
+    kcal = (breast * cfg["breast_milk_kcal_per_ml"]
+            + sum(item["kcal"] for item in formulas.values()))
+    return {
+        "breast_ml": breast,
+        "formulas": formulas,
+        "formula_water_ml": formula_water,
+        "formula_solution_ml": formula_solution,
+        "actual_ml": breast + formula_solution,
+        "kcal": kcal,
+    }
 
 
 def style_grid(ax, xmaj, xmin, ymaj, ymin):
@@ -105,6 +152,23 @@ CN_BOY_LENGTH = {
     12: [71.7, 73.3, 74.9, 76.7, 78.5, 80.1, 81.6],
 }
 
+# 表 A.11  年龄别头围 (cm)
+CN_BOY_HC = {
+    0:  [31.9, 32.7, 33.4, 34.3, 35.2, 36.0, 36.8],
+    1:  [34.8, 35.5, 36.2, 37.0, 37.8, 38.5, 39.2],
+    2:  [36.9, 37.6, 38.3, 39.1, 39.9, 40.6, 41.3],
+    3:  [38.3, 39.0, 39.7, 40.5, 41.3, 42.0, 42.7],
+    4:  [39.4, 40.1, 40.8, 41.6, 42.4, 43.1, 43.9],
+    5:  [40.3, 41.0, 41.7, 42.5, 43.4, 44.1, 44.9],
+    6:  [41.1, 41.8, 42.5, 43.4, 44.2, 44.9, 45.7],
+    7:  [41.8, 42.5, 43.2, 44.0, 44.9, 45.6, 46.4],
+    8:  [42.4, 43.1, 43.8, 44.6, 45.5, 46.2, 47.0],
+    9:  [42.8, 43.5, 44.3, 45.1, 46.0, 46.7, 47.5],
+    10: [43.2, 43.9, 44.7, 45.5, 46.4, 47.1, 47.9],
+    11: [43.6, 44.3, 45.0, 45.8, 46.7, 47.5, 48.3],
+    12: [43.8, 44.6, 45.3, 46.1, 47.0, 47.8, 48.6],
+}
+
 # 百分位 -> 颜色 / 线型 (P50 加粗)
 CN_STYLE = {
     "P3":  ("#d62728", 1.3, "-"),
@@ -136,17 +200,19 @@ def overlay_points(ax, points, label, color="black", ls="-", marker="o",
 
 
 def draw_china(ax, metric_dict, unit, title, ylabel, child=None, child_key=None,
-               with_box=True, xhi=12):
+               with_box=True, xhi=12, ygrid=None):
     """在指定 ax 上绘制中国 WS/T 423 百分位曲线 + 实测点 (供单图/面板复用)。
-    xhi: x轴(月龄)上限, 只画到该月、标签放可见右端 (默认12; 早期可缩到6放大)。"""
+    xhi: x轴(月龄)上限, 只画到该月、标签放可见右端 (默认12; 早期可缩到6放大)。
+    ygrid: (主格线, 次格线) 覆盖按 unit 的默认值 (头围等窄量程指标用)。"""
     mv = [m for m in CN_MONTHS if m <= xhi]            # 可见月龄
     series = {p: [metric_dict[m][i] for m in mv] for i, p in enumerate(CN_PCTL)}
     for p in CN_PCTL:
         color, lw, ls = CN_STYLE[p]
         ax.plot(mv, series[p], color=color, lw=lw, ls=ls, zorder=3)
         ax.annotate(p, xy=(mv[-1], series[p][-1]),
-                    xytext=(4, 0), textcoords="offset points",
-                    va="center", fontsize=9, color=color, fontweight="bold")
+                    xytext=(-4, 0), textcoords="offset points",
+                    ha="right", va="center", fontsize=9,
+                    color=color, fontweight="bold")
 
     drew = False
     if child and child_key:
@@ -159,23 +225,101 @@ def draw_china(ax, metric_dict, unit, title, ylabel, child=None, child_key=None,
                 for m in child["measurements"]]
         drew |= overlay_points(ax, corr, "%s 矫正月龄" % name,
                                color="black", ls="-", marker="o", xmin=0)
-    if drew:
-        ax.legend(loc="upper left", fontsize=9, framealpha=0.9)
-    if unit == "kg" and child and with_box:
-        s = growth_stats(child)
-        if s:
-            ax.text(0.975, 0.025, stats_box_text(s), transform=ax.transAxes,
-                    va="bottom", ha="right", fontsize=8, zorder=12,
-                    family=plt.rcParams["font.family"],
-                    bbox=dict(boxstyle="round,pad=0.5", fc="#fffbe6",
-                              ec="#d4a017", lw=1.2, alpha=0.96))
+    s = growth_stats(child) if (unit == "kg" and child and with_box) else None
+    if drew:  # 有评估框时图例让到右下, 腾出左上 (对齐 Fenton 放大图)
+        ax.legend(loc="lower right" if s else "upper left",
+                  fontsize=9, framealpha=0.9)
+    if s:
+        ax.text(0.025, 0.975, stats_box_text(s), transform=ax.transAxes,
+                va="top", ha="left", fontsize=8, zorder=12,
+                family=plt.rcParams["font.family"],
+                bbox=dict(boxstyle="round,pad=0.5", fc="#fffbe6",
+                          ec="#d4a017", lw=1.2, alpha=0.96))
 
     ax.set_title(title, fontsize=13, fontweight="bold", pad=10)
     ax.set_xlabel("月龄 (月)", fontsize=11)
     ax.set_ylabel(ylabel, fontsize=11)
-    ax.set_xlim(0, xhi + 0.6)
-    ymaj, ymin = (1.0, 0.2) if unit == "kg" else (5.0, 1.0)
+    ax.set_xlim(0, xhi)
+    ymaj, ymin = ygrid if ygrid else ((1.0, 0.2) if unit == "kg" else (5.0, 1.0))
     style_grid(ax, 1, 0.5, ymaj, ymin)
+
+
+def draw_china_percentile_history(ax, child):
+    """中国 WS/T423 百分位追赶历史；只纳入矫正月龄不小于 0 的记录。"""
+    metrics = [
+        ("weight_kg", "体重", "black", "-o"),
+        ("length_cm", "身长", "#2ca02c", "-s"),
+        ("hc_cm", "头围", "#8e44ad", "-^"),
+    ]
+    all_points = []
+    latest_points = []
+    for key, name, color, style in metrics:
+        points = []
+        for m in child.get("measurements", []):
+            cmo = m.get("age_months")
+            value = m.get(key)
+            if cmo is None or cmo < 0 or value is None:
+                continue
+            if key == "length_cm":
+                pct = cn_length_pct(cmo, value)   # 身长有精确 LMS(表B.3反解)
+            else:
+                pct = _pct_from_cutoffs(_cn_cutoffs(
+                    CN_BOY_WEIGHT if key == "weight_kg" else CN_BOY_HC, cmo), value)
+            points.append((_parse(m["date"]).toordinal(), pct, m["date"]))
+        if not points:
+            continue
+        points.sort()
+        xs = [x for x, _, _ in points]
+        ys = [y for _, y, _ in points]
+        ax.plot(xs, ys, style, color=color, lw=1.8, ms=5, mfc="white",
+                mec=color, label=name, zorder=5)
+        all_points.extend(points)
+        latest_points.append((name, color, points[-1]))
+
+    if not all_points:
+        ax.text(0.5, 0.5, "矫正月龄 0 月后暂无可绘制数据",
+                transform=ax.transAxes, ha="center", va="center",
+                fontsize=11, color="gray")
+        ax.set_axis_off()
+        return False
+
+    xs_all = sorted({x for x, _, _ in all_points})
+    span = xs_all[-1] - xs_all[0]
+    pad = max(1.0, span * 0.04)
+    ax.set_xlim(xs_all[0] - pad, xs_all[-1] + pad)
+    ymin = min(y for _, y, _ in all_points)
+    ymax = max(y for _, y, _ in all_points)
+    ylo = max(0, math.floor((ymin - 10) / 5.0) * 5)
+    yhi = max(55, math.ceil((ymax + 10) / 5.0) * 5)
+    ax.set_ylim(ylo, yhi)
+
+    for pv, label in [(3, "P3"), (10, "P10"), (25, "P25"), (50, "P50")]:
+        ax.axhline(pv, color="gray", ls=":", lw=0.8, alpha=0.6)
+        ax.text(0.995, pv, label, transform=ax.get_yaxis_transform(),
+                ha="right", va="bottom", fontsize=8, color="gray")
+
+    for idx, (name, color, point) in enumerate(latest_points):
+        x, pct, dt = point
+        offset = (13, -20, -34)[idx % 3]
+        ax.annotate("%s %.0f%%\n(%s)" % (name, pct, dt[5:]), xy=(x, pct),
+                    xytext=(-6, offset), textcoords="offset points",
+                    ha="right", fontsize=8, fontweight="bold", color=color,
+                    arrowprops=dict(arrowstyle="->", color=color))
+
+    tick_step = max(1, int(math.ceil(len(xs_all) / 10.0)))
+    ticks = xs_all[::tick_step]
+    if ticks[-1] != xs_all[-1]:
+        ticks.append(xs_all[-1])
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([date.fromordinal(x).strftime("%-m/%-d") for x in ticks],
+                       rotation=45, fontsize=8)
+    ax.set_ylabel("百分位 (中国 WS/T 423)", fontsize=11)
+    ax.set_xlabel("日期（仅矫正月龄 ≥0）", fontsize=10)
+    ax.set_title("中国口径百分位追赶历史 — 体重 / 身长 / 头围",
+                 fontsize=13, fontweight="bold", pad=10)
+    ax.legend(loc="upper left", fontsize=9)
+    ax.grid(True, axis="y", ls=":", lw=0.5, alpha=0.5)
+    return True
 
 
 def plot_china(metric_dict, unit, title, ylabel, fname, child=None, child_key=None):
@@ -191,26 +335,59 @@ def plot_china(metric_dict, unit, title, ylabel, fname, child=None, child_key=No
     return out
 
 
-def build_china_panel(fig, child):
-    """在 fig 上绘制中国 WS/T423 体重+身长 (2行)"""
-    axes = fig.subplots(2, 1)
-    # x轴上限自适应: 先到6月, 随矫正月龄增长自动往后延(留~3月余量), 上限12
-    cmos = [m["age_months"] for m in (child or {}).get("measurements", [])
-            if m.get("age_months") is not None] if child else []
-    xhi = min(12, max(6, int(math.ceil(max(cmos))) + 3)) if cmos else 12
-    draw_china(axes[0], CN_BOY_WEIGHT, "kg", "年龄别体重", "体重 (kg)",
-               child, "weight_kg", with_box=False, xhi=xhi)  # 评估框已挪到 Fenton 放大图
-    draw_china(axes[1], CN_BOY_LENGTH, "cm", "年龄别身长", "身长 (cm)",
-               child, "length_cm", xhi=xhi)
-    fig.suptitle("中国 0~%d 月龄男童生长曲线面板 (WS/T 423-2022) — 体重 / 身长" % xhi,
+def _cn_zoom_xhi(child):
+    """中国图放大窗上限(月): 覆盖最大矫正月龄+2月余量, 夹到 3~12 (对齐 Fenton _zoom_lim)"""
+    if child:
+        mos = [m["age_months"] for m in child["measurements"]
+               if m.get("age_months") is not None]
+        if mos:
+            return min(12, max(3, int(math.ceil(max(mos))) + 2))
+    return 3
+
+
+def build_china_weight(fig, child):
+    """中国 WS/T423 体重页(2行): 0~12月全程 + 放大 (对齐 Fenton 体重页格式)"""
+    gs = fig.add_gridspec(2, 1)
+    xhi = _cn_zoom_xhi(child)
+    draw_china(fig.add_subplot(gs[0]), CN_BOY_WEIGHT, "kg", "年龄别体重 (0~12月全程)",
+               "体重 (kg)", child, "weight_kg", with_box=False)
+    draw_china(fig.add_subplot(gs[1]), CN_BOY_WEIGHT, "kg", "年龄别体重 (放大 0~%d月)" % xhi,
+               "体重 (kg)", child, "weight_kg", xhi=xhi)  # 评估框放本图(报告主页), Fenton 放大图不再重复
+    fig.suptitle("中国 WS/T 423-2022 男童 — 体重 (全程 + 放大)",
                  fontsize=15, fontweight="bold")
     fig.supxlabel("数据来源: 国家卫健委 WS/T 423-2022; 灰虚线=实足月龄, 黑实线=矫正月龄",
                   fontsize=8, color="gray")
 
 
-def plot_china_panel(child, out_fname):
+def build_china_growth(fig, child):
+    """中国 WS/T423 身长/头围 + 百分位历史页(2行, 对齐 Fenton 身长/头围页格式)"""
+    gs = fig.add_gridspec(2, 1)
+    top = gs[0].subgridspec(1, 2)
+    xhi = _cn_zoom_xhi(child)
+    draw_china(fig.add_subplot(top[0]), CN_BOY_LENGTH, "cm", "年龄别身长",
+               "身长 (cm)", child, "length_cm", xhi=xhi)
+    draw_china(fig.add_subplot(top[1]), CN_BOY_HC, "cm", "年龄别头围",
+               "头围 (cm)", child, "hc_cm", xhi=xhi, ygrid=(1.0, 0.5))
+    if child:
+        draw_china_percentile_history(fig.add_subplot(gs[1]), child)
+    fig.suptitle("中国 WS/T 423-2022 — 身长 / 头围 + 百分位追赶历史",
+                 fontsize=15, fontweight="bold")
+    fig.supxlabel("数据来源: 国家卫健委 WS/T 423-2022; 灰虚线=实足月龄, 黑实线=矫正月龄",
+                  fontsize=8, color="gray")
+
+
+def plot_china_weight(child, out_fname):
     fig = plt.figure(figsize=(11, 15), layout="constrained")
-    build_china_panel(fig, child)
+    build_china_weight(fig, child)
+    out = os.path.join(OUTPUT_DIR, out_fname)
+    fig.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out
+
+
+def plot_china_growth(child, out_fname):
+    fig = plt.figure(figsize=(11, 15), layout="constrained")
+    build_china_growth(fig, child)
     out = os.path.join(OUTPUT_DIR, out_fname)
     fig.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
@@ -320,7 +497,7 @@ def draw_fenton(ax, metric_key, child=None, xlim=None, title=None, with_box=True
     """在指定 ax 上绘制一条 Fenton 第三代曲线 + 实测点 (供单图/面板复用)"""
     ylabel = FENTON_METRICS[metric_key][2]
     gas = sorted(fenton_table(metric_key))
-    lo, hi = xlim if xlim else (gas[0], gas[-1])
+    lo, hi = xlim if xlim else (max(34, gas[0]), gas[-1])
     n = int(round((hi - lo) / 0.25))
     xs = [lo + i * 0.25 for i in range(n + 1)]
     for p in FENTON_LINES:
@@ -333,8 +510,8 @@ def draw_fenton(ax, metric_key, child=None, xlim=None, title=None, with_box=True
                     fontsize=9, color=color, fontweight="bold")
 
     is_weight = metric_key == "weight_kg"
-    if is_weight:   # 体重图叠加中国 WS/T423 (矫正龄≥40w), 放大图纵轴=千克 scale=1
-        draw_cn_overlay(ax, lo, hi, scale=1)
+    # 三项图均叠加中国 WS/T423；中国标准从足月40w/矫正0月开始。
+    draw_cn_overlay(ax, metric_key, lo, hi, scale=1)
     if child:
         pts = [(m.get("cga_weeks"), m.get(metric_key)) for m in child["measurements"]]
         if overlay_points(ax, pts, child.get("name", "宝宝") + " 矫正胎龄"):
@@ -380,12 +557,19 @@ def _wpct(m):
     return lms_pctl(*combined_lms("weight_kg", m["cga_weeks"]), m["weight_kg"])
 
 
+def _cn_wpct(m):
+    """该测量的体重百分位 (中国 WS/T423 口径, 与中国百分位历史页同口径)"""
+    return _pct_from_cutoffs(_cn_cutoffs(CN_BOY_WEIGHT, m["age_months"]), m["weight_kg"])
+
+
 # 报告各内容页标题 (封面目录 ↔ PDF 顺序 single source of truth)
 TOC = [
+    "中国 WS/T 423-2022 — 体重 (全程 + 放大)",
+    "中国 WS/T 423-2022 — 身长 / 头围 + 百分位追赶历史",
     "Fenton 第三代(2025) — 体重 (连续 + 放大)",
-    "身长 / 头围 + 百分位追赶历史",
-    "中国 WS/T 423-2022 — 体重 / 身长",
+    "Fenton 第三代(2025) — 身长 / 头围 + 百分位追赶历史",
     "每日摄入与增重 — 喂养追赶曲线",
+    "近七日自然日喂养明细 — 逐顿奶量与热量",
 ]
 
 
@@ -431,7 +615,7 @@ def build_cover(fig, child):
             ax.text(x0 + 0.165, yy, v, transform=ax.transAxes, fontsize=11.5,
                     color=INK, fontweight="bold")
 
-    # 出生胎龄 34.5714w -> 34周4天
+    # 小数周转换为“周+天”显示。
     gaw = (child or {}).get("birth_ga_weeks", 0)
     gw, gd = int(gaw), int(round((gaw - int(gaw)) * 7))
     info_rows = [
@@ -461,7 +645,7 @@ def build_cover(fig, child):
             ("矫正胎龄", "%d周%d天 (%d+%d)" % (cw, cd, cw, cd)),
             ("日龄", age_str),
             ("体重", "%.0f g" % s["weight"]),
-            ("当前百分位", "第 %.0f 百分位" % _wpct(ms[-1])),
+            ("当前百分位", "中国 第%.0f · Fenton 第%.0f" % (_cn_wpct(ms[-1]), _wpct(ms[-1]))),
             ("近%d日增速" % s["days"], "%.0f g/天 · %.1f g/kg/天" % (s["g_day"], s["g_kg_day"])),
         ]
         card(0.52, 0.565, 0.42, 0.25, "#f5f9fd", "#c9d8e8")
@@ -501,7 +685,7 @@ def build_cover(fig, child):
     ax.plot([0.06, 0.94], [0.337, 0.337], transform=ax.transAxes,
             color="#c9d8e8", lw=1.1)
     for i, title in enumerate(TOC):
-        yy = 0.305 - i * 0.05
+        yy = 0.305 - i * 0.042
         ax.text(0.075, yy, "第 %d 页" % (i + 2), transform=ax.transAxes,
                 fontsize=11, fontweight="bold", color=BLUE)
         ax.text(0.20, yy, title, transform=ax.transAxes, fontsize=11.5, color=INK)
@@ -522,7 +706,7 @@ def _zoom_lim(child):
     if child:
         cgas = [m["cga_weeks"] for m in child["measurements"] if m.get("cga_weeks")]
         if cgas:
-            return (max(23, int(min(cgas)) - 2), min(50, int(max(cgas)) + 3))
+            return (34, min(50, int(max(cgas)) + 3))
     return None
 
 
@@ -531,8 +715,8 @@ def build_fenton_weight(fig, child):
     gs = fig.add_gridspec(2, 1)
     draw_fenton_who(fig.add_subplot(gs[0]), child)
     zlim = _zoom_lim(child)
-    draw_fenton(fig.add_subplot(gs[1]), "weight_kg", child, xlim=zlim, with_box=True,
-                title="体重 (放大%s)" % ("%d-%dw" % zlim if zlim else ""))
+    draw_fenton(fig.add_subplot(gs[1]), "weight_kg", child, xlim=zlim, with_box=False,
+                title="体重 (放大%s)" % ("%d-%dw" % zlim if zlim else ""))  # 评估框挪到中国放大图
     fig.suptitle("Fenton 第三代(2025) 早产男婴 — 体重 (连续 + 放大)",
                  fontsize=15, fontweight="bold")
     fig.supxlabel("数据来源: Fenton第三代2025(peditools反解) 续接 WHO2006; doi:10.1111/ppe.70035",
@@ -543,8 +727,8 @@ def build_fenton_growth(fig, child):
     """Fenton 身长/头围 + 百分位历史页(2行)"""
     gs = fig.add_gridspec(2, 1)
     top = gs[0].subgridspec(1, 2)
-    draw_fenton(fig.add_subplot(top[0]), "length_cm", child, title="身长")
-    draw_fenton(fig.add_subplot(top[1]), "hc_cm", child, title="头围")
+    draw_fenton(fig.add_subplot(top[0]), "length_cm", child, xlim=(34, 50), title="身长")
+    draw_fenton(fig.add_subplot(top[1]), "hc_cm", child, xlim=(34, 50), title="头围")
     if child:
         draw_percentile_history(fig.add_subplot(gs[1]), child)
     fig.suptitle("Fenton 第三代(2025) — 身长 / 头围 + 百分位追赶历史",
@@ -805,25 +989,25 @@ def derive_ages(child):
         fl = m.get("feeds")
         if not has(fl):
             continue
-        cur = [f for f in fl if f[0] >= day_start]                 # 本日称重后第一顿起
+        cur = [f for f in fl if f[FEED_HOUR] >= day_start]         # 本日称重后第一顿起
         nxt = by_date.get((_parse(m["date"]) + timedelta(days=1)).isoformat())
-        nxt_tail = ([f for f in nxt.get("feeds", []) if f[0] < day_start] if nxt else [])
-        confirmed = set((nxt or {}).get("feeds_confirmed_hours", []))
-        tail_confirmed = bool(nxt_tail) and all(f[0] in confirmed for f in nxt_tail)
-        real = bool(nxt_tail) and (not nxt.get("feeds_estimated") or tail_confirmed)
+        nxt_tail = ([f for f in nxt.get("feeds", []) if f[FEED_HOUR] < day_start] if nxt else [])
+        real = bool(nxt_tail)
         if real:
             tail = nxt_tail
         else:    # 缺次日实测: 次晨按 fallback_feeds 的 hour<9 顿估算
-            tail = [f for f in fallback_feeds if f[0] < day_start]
+            tail = [f for f in fallback_feeds if f[FEED_HOUR] < day_start]
         win = cur + tail
-        m["feed_formula_ml"] = sum(f[1] for f in win)              # 配方=加水量
-        m["feed_breast_ml"] = sum(f[2] for f in win)
-        m["feed_ml"] = m["feed_formula_ml"] + m["feed_breast_ml"]  # 水奶混算(仅备查)
-        m["feed_ml_actual"] = (m["feed_formula_ml"] * feed_cfg["formula_water_to_solution_ratio"]
-                               + m["feed_breast_ml"])
+        summary = summarize_feeds(win, feed_cfg)
+        m["feed_breast_ml"] = summary["breast_ml"]
+        m["feed_formula_ml"] = summary["formula_water_ml"]  # 所有配方加水量(兼容旧字段)
+        m["feed_formula_solution_ml"] = summary["formula_solution_ml"]
+        m["feed_formula_components"] = summary["formulas"]
+        m["feed_ml"] = summary["actual_ml"]
+        m["feed_ml_actual"] = summary["actual_ml"]
+        m["feed_kcal"] = summary["kcal"]
         m["feeds_n"] = len(win)
-        m["feed_window_complete"] = bool(real) and not m.get("feeds_estimated")
-        m["feed_confirmed_hours"] = list(m.get("feeds_confirmed_hours", []))
+        m["feed_window_complete"] = bool(real)
     return child
 
 
@@ -922,17 +1106,27 @@ def plot_intake(child, out_fname):
                 key=lambda m: m["date"])
     if not ds:
         return None
+    cfg = feeding_settings(child)
+    specs = formula_specs(cfg)
     x = list(range(len(ds)))
-    formula = [m.get("feed_formula_ml", 0) for m in ds]
+    formula_series = {
+        spec["field"]: [m.get("feed_formula_components", {}).get(
+            spec["field"], {}).get("solution_ml", 0) for m in ds]
+        for spec in specs
+    }
+    formula = [sum(formula_series[spec["field"]][i] for spec in specs) for i in x]
     breast = [m.get("feed_breast_ml", 0) for m in ds]
-    total = [m["feed_ml"] for m in ds]
+    total = [f + b for f, b in zip(formula, breast)]
     labels = [m["date"][5:] for m in ds]
 
     fig, ax = plt.subplots(figsize=(11, 6))
-    formula_name = feeding_settings(child)["formula_name"]
-    b1 = ax.bar(x, formula, width=0.7, color="#6baed6", label="奶粉(%s)" % formula_name)
-    b2 = ax.bar(x, breast, width=0.7, bottom=formula, color="#fd9d4b",
-                label="母乳")
+    bottom = [0.0] * len(ds)
+    for spec in specs:
+        values = formula_series[spec["field"]]
+        ax.bar(x, values, width=0.7, bottom=bottom, color=spec["color"],
+               label="%s(冲调奶量)" % spec["name"])
+        bottom = [a + b for a, b in zip(bottom, values)]
+    ax.bar(x, breast, width=0.7, bottom=bottom, color="#fd9d4b", label="母乳")
     # 柱顶标注: 总量 + 母乳占比
     for i in x:
         bf = breast[i] / total[i] * 100 if total[i] else 0
@@ -967,9 +1161,37 @@ def feeding_settings(child):
         "breast_milk_kcal_per_ml": 0.67,
         "formula_water_to_solution_ratio": 1.0,
         "day_start_hour": 9,
+        "feed_order": list(FEED_ORDER),
         "fallback_feeds": [],
     }
-    defaults.update((child or {}).get("feeding_config", {}))
+    provided = (child or {}).get("feeding_config", {})
+    if provided and "feed_order" not in provided:
+        raise ValueError("feeding_config 缺少 feed_order；请先迁移为母乳在前、配方在后")
+    defaults.update(provided)
+    order = defaults["feed_order"]
+    if len(order) < 3 or tuple(order[:2]) != FEED_ORDER[:2] or len(set(order)) != len(order):
+        raise ValueError("feeding_config.feed_order 必须以 %s 开头，后接一个或多个配方奶加水量字段"
+                         % (list(FEED_ORDER[:2]),))
+    # 兼容旧单配方配置；新配置用 formulas 为每个配方列声明独立参数。
+    if "formulas" not in defaults:
+        defaults["formulas"] = {
+            order[2]: {
+                "name": defaults["formula_name"],
+                "kcal_per_ml_water": defaults["formula_kcal_per_ml_water"],
+                "water_to_solution_ratio": defaults["formula_water_to_solution_ratio"],
+                "color": "#6baed6",
+            }
+        }
+    missing = [field for field in order[2:] if field not in defaults["formulas"]]
+    if missing:
+        raise ValueError("feeding_config.formulas 缺少字段定义: %s" % missing)
+    for field in order[2:]:
+        spec = defaults["formulas"][field]
+        for key in ("name", "kcal_per_ml_water", "water_to_solution_ratio"):
+            if key not in spec:
+                raise ValueError("feeding_config.formulas.%s 缺少 %s" % (field, key))
+        spec.setdefault("color", "#6baed6")
+        spec.setdefault("short_name", spec["name"])
     return defaults
 
 
@@ -977,7 +1199,7 @@ def draw_feeding(axL, child, standard="who"):
     """在指定 axL 上画 feeding 图(堆叠柱+增重线+目标线). standard: who/cn"""
     cfg = feeding_settings(child)
     ds = sorted((m for m in child["measurements"] if m.get("feed_ml")),
-                key=lambda m: m["date"])
+                key=lambda m: m["date"])[-28:]   # 柱只保留近28天(4周), 更早的看历史报告
     if not ds:
         return False
     ws = sorted((m for m in child["measurements"] if m.get("weight_kg")),
@@ -990,16 +1212,18 @@ def draw_feeding(axL, child, standard="who"):
             gain_by_date[a["date"]] = (b["weight_kg"] - a["weight_kg"]) * 1000.0 / gap / avg
 
     x = list(range(len(ds)))
-    # 容量按【实际奶量(溶液)】: 配方水量×100/90 折算成奶量
-    formula = [m.get("feed_formula_ml", 0) * cfg["formula_water_to_solution_ratio"] for m in ds]
+    specs = formula_specs(cfg)
+    formula_series = {
+        spec["field"]: [m.get("feed_formula_components", {}).get(
+            spec["field"], {}).get("solution_ml", 0) for m in ds]
+        for spec in specs
+    }
+    formula = [sum(formula_series[spec["field"]][i] for spec in specs) for i in x]
     breast = [m.get("feed_breast_ml", 0) for m in ds]
     total = [f + b for f, b in zip(formula, breast)]
     labels = [m["date"][5:] for m in ds]
-    # 预估日或兜底预填日: 体重缺失时前向填充, 仅供画目标线
-    is_fallback = [bool(m.get("feeds_estimated")) for m in ds]
-    is_partial = [is_fallback[i] and bool(m.get("feed_confirmed_hours"))
-                  for i, m in enumerate(ds)]
-    is_plan = [m.get("weight_kg") is None or is_fallback[i] for i, m in enumerate(ds)]
+    # 体重缺失时前向填充, 仅供画目标线
+    is_plan = [m.get("weight_kg") is None for m in ds]
     # 次晨按本日估(缺次日凌晨实测, 用本日凌晨顿填充)
     tail_est = [not m.get("feed_window_complete") for m in ds]
 
@@ -1011,39 +1235,45 @@ def draw_feeding(axL, child, standard="who"):
     eff = [eff_w(m) for m in ds]
 
     axR = axL.twinx()
-    bF = axL.bar(x, formula, width=0.68, color="#6baed6", label="奶粉(冲调奶量)", zorder=2)
-    bB = axL.bar(x, breast, width=0.68, bottom=formula, color="#fd9d4b", label="母乳", zorder=2)
+    bottom = [0.0] * len(ds)
+    formula_bars = []
+    for spec in specs:
+        values = formula_series[spec["field"]]
+        bars = axL.bar(x, values, width=0.68, bottom=bottom, color=spec["color"],
+                       label="%s(冲调奶量)" % spec["name"], zorder=2)
+        formula_bars.append((spec, values, list(bottom), bars))
+        bottom = [a + b for a, b in zip(bottom, values)]
+    bB = axL.bar(x, breast, width=0.68, bottom=bottom, color="#fd9d4b",
+                 label="母乳", zorder=2)
     for i in x:  # 预估/次晨估: 斜纹+半透明区分, 不冒充完整实测
         if is_plan[i] or tail_est[i]:
-            for bb in (bF[i], bB[i]):
+            for bb in [bars[i] for _, _, _, bars in formula_bars] + [bB[i]]:
                 bb.set_hatch("//"); bb.set_alpha(0.5)
     for i in x:
         bf = breast[i] / total[i] * 100 if total[i] else 0
-        if is_partial[i]:
-            tag = "\n(部分兜底)"
-        elif is_plan[i]:
-            tag = "\n(兜底预估)" if is_fallback[i] else "\n(预估)"
-        else:
-            tag = "\n(次晨估)" if tail_est[i] else ""
+        tag = "\n(预估)" if is_plan[i] else ("\n(次晨估)" if tail_est[i] else "")
         mlkg = "\n%.0f mL/kg" % (total[i] / eff[i]) if eff[i] else ""   # 按当天体重
         # 柱顶: 总量 + mL/kg(当天体重) + 母乳占比 (预估/未满日加标注)
         axL.text(i, total[i] + 6, "%d mL%s\n母乳%.0f%%%s" % (total[i], mlkg, bf, tag),
-                 ha="center", va="bottom", fontsize=6.5, zorder=4)
+                 ha="center", va="bottom", fontsize=5.5, zorder=4)
         # 母乳量(橙段内)
         if breast[i] >= 8:
             axL.text(i, formula[i] + breast[i] / 2, "母乳\n%d" % breast[i],
                      ha="center", va="center", fontsize=6.5, color="#5b2c00", zorder=4)
-        # 配方量(蓝段中部)
-        axL.text(i, formula[i] * 0.55, "奶粉\n%d" % formula[i],
-                 ha="center", va="center", fontsize=6.5, color="white",
-                 fontweight="bold", zorder=4)
-        # 热量(蓝段底部): 用配方"水量"×0.813 (=溶液×0.731), 不受折算影响
+        # 各配方冲调液量标在各自色段中部。
+        for spec, values, starts, _bars in formula_bars:
+            if values[i] >= 8:
+                axL.text(i, starts[i] + values[i] / 2,
+                         "%s\n%d" % (spec["short_name"], values[i]),
+                         ha="center", va="center", fontsize=5.8, color="white",
+                         fontweight="bold", zorder=4)
+        # 热量按各配方自己的加水量系数分别计算。
         wkg = eff[i]   # 预估日用前向填充体重估算 kcal/kg
         if wkg:
-            kcal = (ds[i].get("feed_formula_ml", 0) * cfg["formula_kcal_per_ml_water"]
-                    + breast[i] * cfg["breast_milk_kcal_per_ml"])
+            kcal = ds[i].get("feed_kcal", 0)
             axL.text(i, total[i] * 0.04, "≈%d kcal\n%d kcal/kg" % (kcal, kcal / wkg),
-                     ha="center", va="bottom", fontsize=5.3, color="#0b2545",
+                     ha="left", va="center", rotation=90, rotation_mode="anchor",
+                     multialignment="center", fontsize=5.3, color="#fff3b0",
                      fontweight="bold", zorder=4)
 
     gx = [i for i in x if ds[i]["date"] in gain_by_date]
@@ -1089,7 +1319,7 @@ def draw_feeding(axL, child, standard="who"):
                    markerfacecolor="white", markeredgewidth=2,
                    label="该日喂养→增重", zorder=5)
 
-    axL.set_ylabel("每日实际奶量 (mL,溶液; 配方=水量×100/90)", fontsize=10)
+    axL.set_ylabel("每日实际奶量 (mL,溶液; 各配方按各自冲调比折算)", fontsize=10)
     axR.set_ylabel("增重速度 (g/kg/天)", color="#2ca02c", fontsize=11)
     axR.tick_params(axis="y", colors="#2ca02c")
     axL.set_ylim(0, max(total) * 1.2)
@@ -1112,11 +1342,14 @@ def plot_feeding_combined(child, out_fname, standard="who"):
         plt.close(fig)
         return None
     cfg = feeding_settings(child)
+    formula_text = "；".join(
+        "%s≈%.0fkcal/100mL水" % (spec["name"], spec["kcal_per_ml_water"] * 100)
+        for spec in formula_specs(cfg))
     fig.text(0.01, 0.01,
-             "绿点=(次日−当日体重)÷两日均重×1000(标喂养日); 热量: %s≈%.0fkcal/100mL水, "
+             "绿点=(次日−当日体重)÷两日均重×1000(标喂养日); 热量: %s；"
              "母乳≈%.0fkcal/100mL; 假设每日同时称重" %
-             (cfg["formula_name"], cfg["formula_kcal_per_ml_water"] * 100,
-              cfg["breast_milk_kcal_per_ml"] * 100), fontsize=8, color="gray")
+             (formula_text, cfg["breast_milk_kcal_per_ml"] * 100),
+             fontsize=8, color="gray")
     fig.tight_layout(rect=[0, 0.03, 1, 1])
     out = os.path.join(OUTPUT_DIR, out_fname)
     fig.savefig(out, dpi=150)
@@ -1127,10 +1360,10 @@ def plot_feeding_combined(child, out_fname, standard="who"):
 def build_feeding_panel(fig, child):
     """在 fig 上绘制 WHO/中国 双标准 feeding (2行). 返回是否有数据"""
     axes = fig.subplots(2, 1)
-    ok = draw_feeding(axes[0], child, "who") & draw_feeding(axes[1], child, "cn")
+    ok = draw_feeding(axes[0], child, "cn") & draw_feeding(axes[1], child, "who")
     if not ok:
         return False
-    fig.suptitle("每日摄入与增重 — WHO标准 vs 中国WS/T423标准 (两套追赶目标对比)",
+    fig.suptitle("每日摄入与增重 (近28日) — 中国WS/T423标准 vs WHO标准 (两套追赶目标对比)",
                  fontsize=15, fontweight="bold")
     cfg = feeding_settings(child)
     fig.supxlabel(
@@ -1140,6 +1373,108 @@ def build_feeding_panel(fig, child):
         "虚线=今日达匀称所需瞬时增速(含未来下降); 目标=各标准上他自己的身长百分位(非人群50%); "
         "中国偏重→同身长百分位更低→目标更缓",
         fontsize=8, color="gray")
+    return True
+
+
+def build_recent_feeding_detail(fig, child, days=7):
+    """最近若干自然日逐顿奶量/热量明细表。"""
+    ax = fig.add_subplot(111)
+    ax.set_axis_off()
+    cfg = feeding_settings(child)
+    records = sorted(
+        (m for m in child.get("measurements", [])
+         if isinstance(m.get("feeds"), list) and m["feeds"]),
+        key=lambda m: m["date"],
+    )[-days:]
+    if not records:
+        ax.text(0.5, 0.5, "暂无喂养数据", ha="center", va="center", fontsize=14)
+        return False
+
+    specs = formula_specs(cfg)
+    breast_kcal = cfg["breast_milk_kcal_per_ml"]
+    hours = sorted({feed[FEED_HOUR] for m in records for feed in m["feeds"]})
+    feed_maps = [{feed[FEED_HOUR]: feed for feed in m["feeds"]} for m in records]
+
+    columns = ["时点"] + [
+        "%s\n%s" % (m["date"][5:].replace("-", "/"),
+                     ("体重 %.3g kg" % m["weight_kg"])
+                     if m.get("weight_kg") else "体重待录")
+        for m in records
+    ]
+    rows = []
+    for hour in hours:
+        row = ["%02d:00" % hour]
+        for fmap in feed_maps:
+            feed = fmap.get(hour)
+            if feed is None:
+                row.append("—")
+                continue
+            summary = summarize_feeds([feed], cfg)
+            amounts = [summary["breast_ml"]] + [
+                summary["formulas"][spec["field"]]["water_ml"] for spec in specs]
+            row.append("%s mL\n≈%.0f mL · %.1f kcal" %
+                       ("+".join("%g" % value for value in amounts),
+                        summary["actual_ml"], summary["kcal"]))
+        rows.append(row)
+
+    total_row = ["全天合计"]
+    for m in records:
+        summary = summarize_feeds(m["feeds"], cfg)
+        amounts = [summary["breast_ml"]] + [
+            summary["formulas"][spec["field"]]["water_ml"] for spec in specs]
+        ml_per_kg = summary["actual_ml"] / m["weight_kg"] if m.get("weight_kg") else None
+        kcal_per_kg = summary["kcal"] / m["weight_kg"] if m.get("weight_kg") else None
+        total_row.append("%s mL\n≈%.0f mL · %.1f kcal\n%s" %
+                         ("+".join("%g" % value for value in amounts),
+                          summary["actual_ml"], summary["kcal"],
+                          ("%.0f mL/kg · %.1f kcal/kg" %
+                           (ml_per_kg, kcal_per_kg)) if ml_per_kg else ""))
+    rows.append(total_row)
+
+    ax.text(0.5, 0.97, "近七日自然日喂养明细 — 每顿奶量与估算热量",
+            transform=ax.transAxes, ha="center", va="top",
+            fontsize=17, fontweight="bold", color="#22303c")
+    ax.text(0.5, 0.915,
+            "每格第1行=%s；第2行=冲调后实际总奶量 · 估算热量" %
+            "+".join(["母乳"] + [spec["short_name"] + "加水" for spec in specs]),
+            transform=ax.transAxes, ha="center", va="top",
+            fontsize=9.5, color="#5f6f7f")
+
+    table = ax.table(cellText=rows, colLabels=columns, cellLoc="center",
+                     colWidths=[0.075] + [0.925 / len(records)] * len(records),
+                     bbox=[0.02, 0.135, 0.96, 0.73])
+    table.auto_set_font_size(False)
+    table.set_fontsize(6.5)
+    last_row = len(rows)
+    for (r, c), cell in table.get_celld().items():
+        cell.set_edgecolor("#c7d3df")
+        cell.set_linewidth(0.7)
+        if r == 0:
+            cell.set_facecolor("#3b6fb0")
+            cell.get_text().set_color("white")
+            cell.get_text().set_fontweight("bold")
+            cell.get_text().set_fontsize(7.8)
+        elif r == last_row:
+            cell.set_facecolor("#fff3cd")
+            cell.get_text().set_fontweight("bold")
+            cell.get_text().set_fontsize(6.2)
+        elif c == 0:
+            cell.set_facecolor("#edf3f8")
+            cell.get_text().set_fontweight("bold")
+        else:
+            cell.set_facecolor("#ffffff" if r % 2 else "#f7fafc")
+
+    formula_note = "；".join(
+        "%s冲调奶量=加水×%.3f、热量=加水×%.3f" %
+        (spec["name"], spec["water_to_solution_ratio"], spec["kcal_per_ml_water"])
+        for spec in specs)
+    ax.text(0.02, 0.085,
+            "计算口径：自然日 00:00–23:59；%s；母乳热量=mL×%.2f。" %
+            (formula_note, breast_kcal),
+            transform=ax.transAxes, fontsize=8.3, color="#5f6f7f", va="top")
+    ax.text(0.02, 0.04,
+            "注：热量为估算值，母乳实际热量随泌乳阶段和个体成分波动；请始终按产品说明保持奶粉粉水比例。",
+            transform=ax.transAxes, fontsize=8.3, color="#8a6d3b", va="top")
     return True
 
 
@@ -1154,12 +1489,21 @@ def plot_feeding_panel(child, out_fname):
     return out
 
 
-def draw_cn_overlay(ax, lo, hi, scale=1000):
-    """在 PMA(周)坐标上叠加中国 WS/T423 体重百分位(矫正龄, 从40w/矫正0月起), 紫色虚线。
-    scale: 1000=纵轴克(连续图), 1=纵轴千克(放大图)。"""
+def draw_cn_overlay(ax, metric_key, lo, hi, scale=1):
+    """在 PMA(周)坐标上叠加中国 WS/T423 百分位，紫色虚线。
+
+    中国标准按矫正月龄，从40w/矫正0月起；scale 仅供连续体重图把 kg 转成 g。
+    """
     start = max(40.0, lo)
     if hi <= start:
         return
+    metric_tables = {
+        "weight_kg": CN_BOY_WEIGHT,
+        "length_cm": CN_BOY_LENGTH,
+        "hc_cm": CN_BOY_HC,
+    }
+    metric_names = {"weight_kg": "体重", "length_cm": "身长", "hc_cm": "头围"}
+    metric_dict = metric_tables[metric_key]
     pct_col = {"3%": 0, "10%": 1, "50%": 3, "90%": 5, "97%": 6}
     cn_x = [start + i * 0.25 for i in range(int((hi - start) / 0.25) + 1)]
     for p, col in pct_col.items():
@@ -1167,22 +1511,20 @@ def draw_cn_overlay(ax, lo, hi, scale=1000):
         for w in cn_x:
             mo = (w - 40) * 7.0 / 30.44
             a = min(int(mo), 12); b = min(a + 1, 12); f = mo - a
-            ys.append((CN_BOY_WEIGHT[a][col] + (CN_BOY_WEIGHT[b][col] - CN_BOY_WEIGHT[a][col]) * f) * scale)
+            ys.append((metric_dict[a][col] + (metric_dict[b][col] - metric_dict[a][col]) * f) * scale)
         ax.plot(cn_x, ys, color="#8e44ad", ls=(0, (4, 2)), lw=1.0, alpha=0.75, zorder=2)
-        ax.annotate("中" + p, xy=(cn_x[-1], ys[-1]), xytext=(2, 0),
-                    textcoords="offset points", va="center", fontsize=7, color="#8e44ad")
-    ax.plot([], [], color="#8e44ad", ls=(0, (4, 2)), lw=1.0, label="中国WS/T423(矫正龄,≥40w)")
+        ax.annotate("中" + p, xy=(cn_x[0], ys[0]), xytext=(3, 0),
+                    textcoords="offset points", ha="left", va="center",
+                    fontsize=6.5, color="#8e44ad")
+    ax.plot([], [], color="#8e44ad", ls=(0, (4, 2)), lw=1.0,
+            label="中国WS/T423%s(矫正龄,≥40w)" % metric_names[metric_key])
 
 
 def draw_fenton_who(ax, child, lo=None, hi=None):
     """在指定 ax 上画 Fenton(早产)续接 WHO(足月后) 连续体重曲线。
-    lo/hi 缺省时按宝宝最新数据自适应滑动窗口: 左≥34w(锚出生)、随月龄往后挪, 右留余量。"""
-    if lo is None or hi is None:
-        cgas = [m["cga_weeks"] for m in (child or {}).get("measurements", [])
-                if m.get("cga_weeks")] if child else []
-        mx = max(cgas) if cgas else 40.0
-        lo = max(34, int(round(mx)) - 18) if lo is None else lo   # 左端: 锚34(含出生), 随月龄往后挪
-        hi = 75 if hi is None else hi                             # 右端固定75(WHO数据上限)
+    lo/hi 缺省时固定从34w开始，右端到75w。"""
+    lo = 34 if lo is None else lo
+    hi = 75 if hi is None else hi
     xs = [lo + i * 0.25 for i in range(int((hi - lo) / 0.25) + 1)]
     ax.axvspan(lo, FENTON_MAX_W, color="#eef5ff", alpha=0.6, zorder=0)
     ax.axvspan(FENTON_MAX_W, hi, color="#fff6ec", alpha=0.6, zorder=0)
@@ -1194,7 +1536,7 @@ def draw_fenton_who(ax, child, lo=None, hi=None):
         ax.annotate(p, xy=(xs[-1], y[-1]), xytext=(4, 0), textcoords="offset points",
                     va="center", fontsize=9, color=c, fontweight="bold")
     # 叠加中国 WS/T423 标准 (矫正龄, 从 40w/矫正0月 起), 紫色虚线对比 (连续图纵轴=克)
-    draw_cn_overlay(ax, lo, hi, scale=1000)
+    draw_cn_overlay(ax, "weight_kg", lo, hi, scale=1000)
     if child:
         pts = sorted((m["cga_weeks"], m["weight_kg"] * 1000) for m in child["measurements"]
                      if m.get("weight_kg") and m.get("cga_weeks"))
@@ -1207,7 +1549,7 @@ def draw_fenton_who(ax, child, lo=None, hi=None):
                         (FENTON_MAX_W, "Fenton→WHO衔接", "#b06000")]:
         ax.axvline(w, color=col, ls="--", lw=1.1, alpha=0.7)
         ax.text(w, ax.get_ylim()[1] * 0.99, " " + txt, fontsize=8, color=col, va="top")
-    ax.set_title("Fenton(早产)续接WHO(足月后) 连续体重曲线  [蓝区=Fenton 22-50w, 橙区=WHO]",
+    ax.set_title("Fenton(早产)续接WHO(足月后) 连续体重曲线  [蓝区=Fenton 34-50w, 橙区=WHO]",
                  fontsize=13, fontweight="bold", pad=10)
     ax.set_xlabel("矫正胎龄 PMA (周)   [40w=矫正0月, ~52.8w=矫正3月, ~57w=矫正4月]", fontsize=11)
     ax.set_ylabel("体重 (g)", fontsize=11)
@@ -1215,7 +1557,7 @@ def draw_fenton_who(ax, child, lo=None, hi=None):
     style_grid(ax, 2, 1, 500, 100)
 
 
-def plot_fenton_who(child, out_fname, lo=22, hi=60):
+def plot_fenton_who(child, out_fname, lo=34, hi=60):
     fig, ax = plt.subplots(figsize=(13, 7.5))
     draw_fenton_who(ax, child, lo, hi)
     ax.text(0.005, -0.1, "≤50w: Fenton第三代2025(含40-50w WHO拼接); >50w: WHO2006(矫正龄); 50w重合故连续。",
@@ -1344,11 +1686,11 @@ def main():
         plt.rcParams["pdf.fonttype"] = 42   # TrueType, 文字可选/可搜索
         A4, A4L = (8.27, 11.69), (11.69, 8.27)   # 纵向 / 横向(绘图比例)
         # feeding 页柱子随天数增多, 内容按横向画, 最后旋转贴到纵向A4页(转纸阅读)
-        pages = [(build_cover, A4), (build_fenton_weight, A4),
-                 (build_fenton_growth, A4), (build_china_panel, A4),
-                 (build_feeding_panel, A4L)]
-        feed_idx = next(i for i, (b, _) in enumerate(pages)
-                        if b is build_feeding_panel)
+        pages = [(build_cover, A4), (build_china_weight, A4),
+                 (build_china_growth, A4),
+                 (build_fenton_weight, A4), (build_fenton_growth, A4),
+                 (build_feeding_panel, A4L), (build_recent_feeding_detail, A4L)]
+        landscape_idxs = [i for i, (_, size) in enumerate(pages) if size == A4L]
         pdf = os.path.join(OUTPUT_DIR, "growth_report.pdf")
         with PdfPages(pdf) as pp:
             for build, size in pages:
@@ -1357,9 +1699,10 @@ def main():
                 pp.savefig(fig)
                 plt.close(fig)
         plt.rcParams["font.family"] = prev_family   # 还原(PNG 仍用 Noto)
-        rotate_pdf_page_to_portrait(pdf, feed_idx)   # 全页纵向A4, feeding内容转90°
+        for page_idx in landscape_idxs:
+            rotate_pdf_page_to_portrait(pdf, page_idx)  # 全页纵向A4, 横向内容转90°
         print("已生成矢量 A4 PDF:", pdf,
-              "(%d 页全纵向A4; feeding内容横向(转纸看), 文字可选)" % len(pages))
+              "(%d 页全纵向A4; 喂养内容横向(转纸看), 文字可选)" % len(pages))
 
 
 def report_percentiles(child):
